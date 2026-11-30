@@ -32,7 +32,6 @@ It needs Rex, `jq`, `bash` and the Python 3 that macOS has. The agents must run 
 | `/start claude` | Open a new agent in a tab and add it to the channel |
 | `/revive NAME` | Start an agent that ended, with its saved session |
 | `/invite N`, `/remove NAME` | Add or take out an agent |
-| `/jump NAME`, `/back` | Bring an agent's pane beside the chat, and return it |
 | `/new NAME` | Make a channel |
 | `/pause`, `/resume` | Stop and start delivery to agents |
 | Tab | Next channel |
@@ -61,5 +60,4 @@ Set `ZEPPELIN_DIR` to use another data folder, for example in a test.
 
 - It works in Rex only. It uses Rex to find panes, to paste text and to read each agent's state.
 - Any agent can post under the name "me". Nothing prevents it.
-- Do not close a pane that `/jump` moved beside the chat: that ends the agent. Use `/back`.
 - `/revive` is exact for Claude Code. For Codex and Antigravity it resumes the most recent session in the agent's directory.

@@ -23,8 +23,6 @@ HINT = ""
 KEYS = "Enter send · → accept the grey text · ↑↓ other choices · Tab next channel · PgUp/PgDn scroll · Ctrl-C quit"
 COMMANDS = {
     "/start": "claude|codex|agy",
-    "/jump": "NAME",
-    "/back": "",
     "/revive": "NAME",
     "/invite": "N or all",
     "/remove": "NAME",
@@ -36,8 +34,6 @@ COMMANDS = {
 }
 ABOUT = {
     "/start": "open a new agent in a tab and add it here",
-    "/jump": "bring an agent's pane beside the chat",
-    "/back": "return those panes to their own tabs",
     "/revive": "start an agent that ended, with its session",
     "/invite": "add a listed agent to this channel",
     "/remove": "take an agent out of this channel",
@@ -242,9 +238,6 @@ class Chat:
             self.note = "channel names use a-z, 0-9, - and _"
         elif word == "/invite":
             self.invite(arg)
-        elif word == "/jump" and arg:
-            code, out = self.run("jump", arg.split()[0], self.channel)
-            self.note = out.splitlines()[-1][:200] if out else "cannot open that agent"
         elif word == "/revive" and NAME_OK.match(arg):
             channel = self.channel
 
@@ -255,9 +248,6 @@ class Chat:
 
             self.note = f"starting {arg} again…"
             threading.Thread(target=again, daemon=True).start()
-        elif word == "/back":
-            code, out = self.run("back")
-            self.note = out.splitlines()[-1][:200] if out else ""
         elif word == "/start":
             self.start(text.partition(" ")[2].strip())
         elif word == "/remove" and NAME_OK.match(arg):
@@ -324,7 +314,7 @@ class Chat:
         first = text.split(" ")[0]
         if start == 0 and word.startswith("/"):
             found = [c for c in COMMANDS if c.startswith(word)]
-        elif first in ("/jump", "/remove") and text.count(" ") == 1:
+        elif first == "/remove" and text.count(" ") == 1:
             found = [m for m in self.members(self.channel) if m.startswith(word)]
         elif first == "/revive" and text.count(" ") == 1:
             found = [m for m in self.ended() if m.startswith(word)]
