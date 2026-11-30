@@ -423,50 +423,6 @@ case "$cmd" in
     open_agent "$kind" "$n" "$c" "$d" "$run"
     echo "started $n again in #$c"
     ;;
-  jump)
-    n="${1:-}"; c=$(chan_name "${2:-}"); m=$(members_of "$c")
-    [ -n "$n" ] || die "usage: zep jump NAME [CHANNEL]"
-    found=$(awk -F'\t' -v n="$n" 'index($1, n) == 1 { print $1 "\t" $2 }' "$m" 2>/dev/null)
-    exact=$(printf '%s\n' "$found" | awk -F'\t' -v n="$n" '$1 == n')
-    [ -n "$exact" ] && found="$exact"
-    [ -n "$found" ] || die "no member of #$c has a name that starts with $n"
-    [ "$(printf '%s\n' "$found" | grep -c .)" = "1" ] || die "several members match $n: $(printf '%s\n' "$found" | cut -f1 | tr '\n' ' ')"
-    b="${found##*	}"; name="${found%%	*}"
-    pane=$(my_pane) || die "run this from the chat screen"
-    anchor="${pane%% *}"
-    [ "$b" != "$anchor" ] || die "that is the chat itself"
-    wins=$(rex block ls --json 2>/dev/null)
-    wb=$(printf '%s' "$wins" | jq -r --arg b "$b" '.blocks[] | select(.block_id == $b) | .window_id')
-    wa=$(printf '%s' "$wins" | jq -r --arg b "$anchor" '.blocks[] | select(.block_id == $b) | .window_id')
-    [ -n "$wb" ] || die "the pane of $name is closed"
-    if [ "$wb" != "$wa" ]; then
-      label=$(rex session inspect --json 2>/dev/null | jq -r --arg w "$wb" '.windows[] | select(.window_id == $w) | .label // ""')
-      case "$label" in "Window "*|"") label="$name" ;; esac
-      rex move "$b" right "$anchor" --ratio 55 >/dev/null 2>&1 || die "cannot bring $name beside the chat"
-      printf '%s\t%s\n' "$b" "$label" >> "$dir/docked"
-    fi
-    rex focus "$b" >/dev/null 2>&1
-    echo "$name is beside the chat. Use /back to return it. Do not close its pane: that ends the agent."
-    ;;
-  back)
-    pane=$(my_pane) || die "run this from the chat screen"
-    anchor="${pane%% *}"
-    [ -s "$dir/docked" ] || { echo "no agent is beside the chat"; exit 0; }
-    wins=$(rex block ls --json 2>/dev/null)
-    wa=$(printf '%s' "$wins" | jq -r --arg b "$anchor" '.blocks[] | select(.block_id == $b) | .window_id')
-    count=0
-    while IFS=$'\t' read -r b label; do
-      [ -n "$b" ] || continue
-      wb=$(printf '%s' "$wins" | jq -r --arg b "$b" '.blocks[] | select(.block_id == $b) | .window_id')
-      [ "$wb" = "$wa" ] || continue
-      ph=$(rex window new "${label:-agent}" --focus=false --json -- sleep 600 2>/dev/null | jq -er '.block_ids[0]') || continue
-      if rex move "$b" right "$ph" >/dev/null 2>&1; then count=$((count + 1)); fi
-      rex block close "$ph" >/dev/null 2>&1
-    done < "$dir/docked"
-    : > "$dir/docked"
-    rex focus "$anchor" >/dev/null 2>&1
-    echo "returned $count agent pane(s) to their own tabs"
-    ;;
   ui) c=$(chan_name "${1:-}"); exec /usr/bin/python3 "$(dirname "$0")/zep-ui" "$c" ;;
   open)
     c=$(chan_name "${1:-}")
@@ -481,8 +437,6 @@ For you:
   zep open [CHANNEL]     open the chat screen in a new Rex tab
   zep ui [CHANNEL]       show the chat screen in this terminal
   zep who [CHANNEL]      list the members and their state
-  zep jump NAME [CHANNEL]   bring a member's pane beside the chat (from the chat screen)
-  zep back                  return those panes to their own tabs
   zep start claude|codex|agy [NAME] [CHANNEL] [DIRECTORY]   open a new agent in a Rex tab and add it to the channel
   zep revive NAME [CHANNEL]   start an agent that ended, with its saved session, and add it again
   zep agents [CHANNEL]   list running agents that are not in the channel
