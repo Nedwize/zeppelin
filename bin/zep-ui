@@ -29,6 +29,7 @@ COMMANDS = {
     "/new": "NAME",
     "/pause": "",
     "/resume": "",
+    "/sound": "",
     "/help": "",
     "/quit": "",
 }
@@ -40,10 +41,12 @@ ABOUT = {
     "/new": "make a channel",
     "/pause": "stop delivery to agents",
     "/resume": "start delivery again",
+    "/sound": "turn the sounds on or off",
     "/help": "show the keys",
     "/quit": "close this screen",
 }
 AGENTS = ("claude", "codex", "agy")
+SOUNDS = {"message": "Pop", "attention": "Ping"}
 
 
 class Chat:
@@ -56,6 +59,8 @@ class Chat:
         self.states = {}
         self.others = {}
         self.models = {}
+        self.heard = {}
+        self.played = 0.0
         self.pick = 0
         self.buffer = ""
         self.cursor = 0
@@ -132,6 +137,28 @@ class Chat:
         if not self.buffer.startswith("/") or " " in self.buffer or self.cursor != len(self.buffer):
             return []
         return [name for name in COMMANDS if name.startswith(self.buffer)]
+
+    def muted(self):
+        return os.path.exists(os.path.join(DIR, "MUTED"))
+
+    def play(self, kind):
+        path = f"/System/Library/Sounds/{SOUNDS[kind]}.aiff"
+        if self.muted() or time.time() - self.played < 1.5 or not os.path.exists(path):
+            return
+        self.played = time.time()
+        try:
+            subprocess.Popen(["/usr/bin/afplay", "-v", "0.6", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def listen(self):
+        for name in self.channels():
+            rows = [msg["row"] for msg in self.messages(name) if msg.get("who") not in (None, "me")]
+            newest = rows[-1] if rows else 0
+            before = self.heard.get(name)
+            self.heard[name] = newest
+            if before is not None and newest > before:
+                self.play("message")
 
     def paused(self):
         return os.path.exists(os.path.join(DIR, "PAUSED"))
@@ -214,6 +241,9 @@ class Chat:
                         found[parts[0]] = parts[1]
                     if len(parts) >= 5 and parts[4]:
                         live[parts[0]] = parts[4]
+            known = self.states.get(channel)
+            if known is not None and any(state == "blocked" and known.get(name) != "blocked" for name, state in found.items()):
+                self.play("attention")
             if self.states.get(channel) != found or self.models.get(channel) != live:
                 self.states[channel] = found
                 self.models[channel] = live
@@ -253,6 +283,15 @@ class Chat:
         elif word == "/remove" and NAME_OK.match(arg):
             code, out = self.run("remove", arg, self.channel)
             self.note = out.splitlines()[-1][:200] if out else ""
+        elif word == "/sound":
+            flag = os.path.join(DIR, "MUTED")
+            if os.path.exists(flag):
+                os.remove(flag)
+                self.note = "sounds are on"
+                self.play("message")
+            else:
+                open(flag, "a").close()
+                self.note = "sounds are off"
         elif word == "/help":
             self.note = KEYS
         elif word in ("/quit", "/q"):
@@ -816,6 +855,7 @@ def loop(scr, chat):
     while chat.alive:
         for name in chat.channels():
             chat.seen.setdefault(name, len(chat.messages(name)))
+        chat.listen()
         if "working" in chat.states.get(chat.channel, {}).values():
             chat.dirty = True
         if chat.dirty:

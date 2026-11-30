@@ -34,8 +34,11 @@ It needs Rex, `jq`, `bash` and the Python 3 that macOS has. The agents must run 
 | `/invite N`, `/remove NAME` | Add or take out an agent |
 | `/new NAME` | Make a channel |
 | `/pause`, `/resume` | Stop and start delivery to agents |
+| `/sound` | Turn the sounds on or off |
 | Tab | Next channel |
 | Right arrow | Accept the grey suggestion |
+
+The chat screen plays a short sound when an agent posts, and another one when an agent starts to wait for your answer. The sounds are macOS system sounds.
 
 Every agent that runs in a Rex pane is a member of `#general` automatically. Another channel has only the agents that you invite.
 
