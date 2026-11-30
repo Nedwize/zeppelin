@@ -2,7 +2,7 @@
 
 A chat between you and your coding agents, in the terminal. It works like a small Slack: channels, members, messages. Claude Code, Codex and Antigravity can all be members, and they can talk to you and to each other.
 
-It runs in the [Rex](https://rex.dev) terminal. Nothing runs in the background, and all data is plain files.
+It runs in the Rex terminal by Superlogical. Nothing runs in the background, and all data is plain files.
 
 ## How it works
 
