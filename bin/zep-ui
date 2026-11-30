@@ -1,0 +1,862 @@
+#!/usr/bin/python3
+import curses
+import datetime
+import glob
+import json
+import locale
+import os
+import re
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+
+DIR = os.environ.get("ZEPPELIN_DIR") or os.path.expanduser("~/zeppelin")
+CMD = os.path.join(os.path.dirname(os.path.realpath(__file__)), "zep")
+NAME_OK = re.compile(r"^[a-z0-9_-]+$")
+SIDEBAR = 30
+DOTS = {"idle": "●", "done": "●", "blocked": "?", "error": "!", "gone": "×"}
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+LOGOS = {"claude": ("✻", 14), "codex": ("◎", 15), "agy": ("◆", 16), "opencode": ("◇", 15)}
+HINT = ""
+KEYS = "Enter send · → accept the grey text · ↑↓ other choices · Tab next channel · PgUp/PgDn scroll · Ctrl-C quit"
+COMMANDS = {
+    "/start": "claude|codex|agy",
+    "/jump": "NAME",
+    "/back": "",
+    "/revive": "NAME",
+    "/invite": "N or all",
+    "/remove": "NAME",
+    "/new": "NAME",
+    "/pause": "",
+    "/resume": "",
+    "/help": "",
+    "/quit": "",
+}
+ABOUT = {
+    "/start": "open a new agent in a tab and add it here",
+    "/jump": "bring an agent's pane beside the chat",
+    "/back": "return those panes to their own tabs",
+    "/revive": "start an agent that ended, with its session",
+    "/invite": "add a listed agent to this channel",
+    "/remove": "take an agent out of this channel",
+    "/new": "make a channel",
+    "/pause": "stop delivery to agents",
+    "/resume": "start delivery again",
+    "/help": "show the keys",
+    "/quit": "close this screen",
+}
+AGENTS = ("claude", "codex", "agy")
+
+
+class Chat:
+    def __init__(self, first):
+        os.makedirs(DIR, exist_ok=True)
+        self.touch(first)
+        self.channel = first
+        self.cache = {}
+        self.seen = {}
+        self.states = {}
+        self.others = {}
+        self.models = {}
+        self.pick = 0
+        self.buffer = ""
+        self.cursor = 0
+        self.scroll = 0
+        self.note = ""
+        self.dirty = True
+        self.alive = True
+
+    def touch(self, name):
+        open(os.path.join(DIR, name + ".jsonl"), "a").close()
+
+    def channels(self):
+        names = sorted(os.path.basename(p)[:-6] for p in glob.glob(os.path.join(DIR, "*.jsonl")))
+        return names or ["general"]
+
+    def kinds(self):
+        found = {}
+        try:
+            with open(os.path.join(DIR, "kinds")) as f:
+                for line in f:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) == 2:
+                        found[parts[0]] = parts[1]
+        except OSError:
+            pass
+        return found
+
+    def position(self, channel, name):
+        try:
+            with open(os.path.join(DIR, f"{channel}.{name}.pos")) as f:
+                return int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return 0
+
+    def ended(self):
+        here = set(self.members(self.channel))
+        found = []
+        try:
+            with open(os.path.join(DIR, "agents")) as f:
+                for line in f:
+                    name = line.split("\t")[0]
+                    if name and name not in here and name not in found:
+                        found.append(name)
+        except OSError:
+            pass
+        return found
+
+    def receipt(self, msg):
+        people = self.members(self.channel)
+        row = msg["row"]
+        if msg["to"]:
+            targets = [name for name in msg["to"] if name in people]
+            if not targets:
+                return ""
+        else:
+            targets = people
+        if not targets:
+            return "no agent is in this channel"
+
+        def listed(names):
+            return ", ".join(names) if len(names) <= 3 else f"{len(names)} agents"
+
+        got = [name for name in targets if self.position(self.channel, name) >= row]
+        held = [name for name in targets if name not in got]
+        parts = []
+        if got:
+            parts.append("✓ delivered to " + listed(got))
+        if held:
+            why = "delivery is paused" if self.paused() else "busy or waiting for your answer"
+            parts.append("held for " + listed(held) + f" ({why})")
+        return " · ".join(parts)
+
+    def menu(self):
+        if not self.buffer.startswith("/") or " " in self.buffer or self.cursor != len(self.buffer):
+            return []
+        return [name for name in COMMANDS if name.startswith(self.buffer)]
+
+    def paused(self):
+        return os.path.exists(os.path.join(DIR, "PAUSED"))
+
+    def members(self, name):
+        try:
+            with open(os.path.join(DIR, name + ".members")) as f:
+                return [line.split("\t")[0] for line in f if line.strip()]
+        except OSError:
+            return []
+
+    def messages(self, name):
+        path = os.path.join(DIR, name + ".jsonl")
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return []
+        key = (stat.st_size, stat.st_mtime_ns)
+        cached = self.cache.get(name)
+        if cached and cached[0] == key:
+            return cached[1]
+        out = []
+        with open(path, errors="replace") as f:
+            for raw in f.read().splitlines()[-4000:]:
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict) or not isinstance(rec.get("id"), int):
+                    continue
+                at = str(rec.get("at", ""))
+                if "event" in rec:
+                    verb = "was removed" if rec["event"] == "removed" else str(rec["event"])
+                    out.append({"when": at[11:16], "day": at[:10], "system": f"{rec.get('who', '')} {verb}"})
+                else:
+                    out.append({
+                        "when": at[11:16],
+                        "day": at[:10],
+                        "who": str(rec.get("from", "")),
+                        "lines": str(rec.get("text", "")).split("\n"),
+                        "row": rec["id"],
+                        "to": [str(t) for t in rec.get("to") or []],
+                        "model": str(rec.get("model", "")),
+                    })
+        self.cache[name] = (key, out)
+        self.dirty = True
+        return out
+
+    def run(self, *args, as_me=False):
+        env = dict(os.environ)
+        if as_me:
+            env["ZEPPELIN_AS"] = "me"
+        try:
+            done = subprocess.run([CMD, *args], env=env, capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as err:
+            return 1, str(err)
+        return done.returncode, (done.stderr or done.stdout).strip()
+
+    def send(self, text):
+        channel = self.channel
+
+        def work():
+            code, out = self.run("post", "-c", channel, text, as_me=True)
+            self.note = "" if code == 0 and "paused" not in out else out.splitlines()[-1][:200] if out else "post failed"
+            self.dirty = True
+
+        self.note = "sending…"
+        threading.Thread(target=work, daemon=True).start()
+
+    def watch_states(self):
+        while self.alive:
+            channel = self.channel
+            self.run("sync", channel)
+            code, out = self.run("who", channel)
+            found, live = {}, {}
+            if code == 0:
+                for line in out.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 3:
+                        found[parts[0]] = parts[1]
+                    if len(parts) >= 5 and parts[4]:
+                        live[parts[0]] = parts[4]
+            if self.states.get(channel) != found or self.models.get(channel) != live:
+                self.states[channel] = found
+                self.models[channel] = live
+                self.dirty = True
+            code, out = self.run("agents", channel)
+            listed = [line.split("\t") for line in out.splitlines() if line.count("\t") == 4] if code == 0 else []
+            if self.others.get(channel) != listed:
+                self.others[channel] = listed
+                self.dirty = True
+            time.sleep(5)
+
+    def command(self, text):
+        word, _, arg = text.partition(" ")
+        arg = arg.strip().lstrip("#")
+        if word in ("/pause", "/resume"):
+            code, out = self.run(word[1:])
+            self.note = out.splitlines()[0][:200] if out else ""
+        elif word == "/new" and NAME_OK.match(arg):
+            self.touch(arg)
+            self.switch(arg)
+        elif word == "/new":
+            self.note = "channel names use a-z, 0-9, - and _"
+        elif word == "/invite":
+            self.invite(arg)
+        elif word == "/jump" and arg:
+            code, out = self.run("jump", arg.split()[0], self.channel)
+            self.note = out.splitlines()[-1][:200] if out else "cannot open that agent"
+        elif word == "/revive" and NAME_OK.match(arg):
+            channel = self.channel
+
+            def again():
+                code, out = self.run("revive", arg, channel)
+                self.note = out.splitlines()[-1][:200] if out else "cannot start that agent"
+                self.dirty = True
+
+            self.note = f"starting {arg} again…"
+            threading.Thread(target=again, daemon=True).start()
+        elif word == "/back":
+            code, out = self.run("back")
+            self.note = out.splitlines()[-1][:200] if out else ""
+        elif word == "/start":
+            self.start(text.partition(" ")[2].strip())
+        elif word == "/remove" and NAME_OK.match(arg):
+            code, out = self.run("remove", arg, self.channel)
+            self.note = out.splitlines()[-1][:200] if out else ""
+        elif word == "/help":
+            self.note = KEYS
+        elif word in ("/quit", "/q"):
+            self.alive = False
+        else:
+            self.note = "no such command. Type / to see the commands."
+
+    def start(self, arg):
+        rest, _, where = arg.partition(" in ")
+        agent, _, name = rest.partition(" as ")
+        agent, name, where = agent.strip(), name.strip(), os.path.expanduser(where.strip())
+        if agent not in ("claude", "codex", "agy") or (name and not NAME_OK.match(name)):
+            self.note = "use /start claude, /start codex as NAME, or /start agy in DIRECTORY"
+            return
+        channel = self.channel
+
+        def work():
+            code, out = self.run("start", agent, name, channel, *([where] if where else []))
+            self.note = out.splitlines()[-1][:200] if out else "start failed"
+            self.dirty = True
+
+        self.note = f"starting {agent}…"
+        threading.Thread(target=work, daemon=True).start()
+
+    def invite(self, arg):
+        listed = self.others.get(self.channel, [])
+        which, _, name = arg.partition(" as ")
+        which, name = which.strip(), name.strip()
+        if which == "all":
+            picks = [(row, row[2]) for row in listed]
+        elif which.isdigit() and 1 <= int(which) <= len(listed):
+            picks = [(listed[int(which) - 1], name or listed[int(which) - 1][2])]
+        else:
+            self.note = "use /invite N, /invite N as NAME, or /invite all (N is the number under OTHER AGENTS)"
+            return
+        taken = set(self.members(self.channel))
+        channel = self.channel
+
+        def work():
+            notes = []
+            for row, wanted in picks:
+                final, i = wanted, 2
+                while final in taken or final == "me" or not NAME_OK.match(final):
+                    final = f"{wanted if NAME_OK.match(wanted) else 'agent'}-{i}"
+                    i += 1
+                taken.add(final)
+                code, out = self.run("invite", row[0], final, channel)
+                notes.append(out.splitlines()[-1][:120] if out else "invite failed")
+            self.note = " · ".join(notes)[:300]
+            self.dirty = True
+
+        self.note = "inviting…"
+        threading.Thread(target=work, daemon=True).start()
+
+    def options(self):
+        text = self.buffer[: self.cursor]
+        start = text.rfind(" ") + 1
+        word = text[start:]
+        first = text.split(" ")[0]
+        if start == 0 and word.startswith("/"):
+            found = [c for c in COMMANDS if c.startswith(word)]
+        elif first in ("/jump", "/remove") and text.count(" ") == 1:
+            found = [m for m in self.members(self.channel) if m.startswith(word)]
+        elif first == "/revive" and text.count(" ") == 1:
+            found = [m for m in self.ended() if m.startswith(word)]
+        elif first == "/start" and text.count(" ") == 1:
+            found = [a for a in AGENTS if a.startswith(word)]
+        elif not text.startswith("/") and word.startswith("@"):
+            found = [m for m in ["@" + name for name in self.members(self.channel)] + ["@all"] if m.startswith(word)]
+        else:
+            found = []
+        return start, word, found
+
+    def choice(self):
+        start, word, found = self.options()
+        if not found or self.cursor != len(self.buffer):
+            return start, word, None, 0
+        return start, word, found[self.pick % len(found)], len(found)
+
+    def complete(self):
+        start, word, best, count = self.choice()
+        if not best:
+            return
+        tail = " "
+        self.buffer = self.buffer[:start] + best + tail
+        self.cursor = len(self.buffer)
+        self.pick = 0
+
+    def ghost(self):
+        if "\n" in self.buffer:
+            return ""
+        if not self.buffer:
+            return f"Message #{self.channel}"
+        start, word, best, count = self.choice()
+        if best:
+            hint = COMMANDS.get(best, "")
+            return best[len(word):] + (f" {hint}" if hint else "")
+        first, _, rest = self.buffer.partition(" ")
+        if first in COMMANDS and COMMANDS[first] and not rest.strip() and self.buffer.endswith(" "):
+            return COMMANDS[first]
+        return ""
+
+    def switch(self, name):
+        self.seen[self.channel] = len(self.messages(self.channel))
+        self.channel = name
+        self.scroll = 0
+        self.dirty = True
+
+    def step(self, delta):
+        names = self.channels()
+        at = names.index(self.channel) if self.channel in names else 0
+        self.switch(names[(at + delta) % len(names)])
+
+
+def put(win, y, x, text, attr=0):
+    height, width = win.getmaxyx()
+    if y < 0 or y >= height or x >= width or not text:
+        return
+    try:
+        win.addstr(y, x, text[: width - x - 1], attr)
+    except curses.error:
+        pass
+
+
+NAMES = 8
+GOOD, WARN, BAD = 11, 12, 13
+JOINED = re.compile(r"^([a-z0-9_-]+) (joined|left|was removed)")
+
+
+def palette(chat):
+    order = {}
+    for msg in chat.messages(chat.channel):
+        name = msg.get("who")
+        if not name:
+            found = JOINED.match(msg["system"])
+            name = found.group(1) if found else None
+        if name and name != "me" and name not in order:
+            order[name] = len(order)
+    for name in chat.members(chat.channel):
+        if name not in order:
+            order[name] = len(order)
+    return order
+
+
+def logo(kind):
+    mark, pair = LOGOS.get(kind, ("", 0))
+    return mark, curses.color_pair(pair)
+
+
+def name_attr(order, name, bold=True):
+    if name == "me":
+        return curses.A_BOLD
+    return curses.color_pair(1 + order.get(name, sum(map(ord, name))) % NAMES) | (curses.A_BOLD if bold else 0)
+
+
+def marked(order, text, base=0):
+    names = sorted(order, key=len, reverse=True)
+    if not names:
+        return [(text, base)]
+    pattern = re.compile(r"(?<![a-z0-9_-])(@?)(" + "|".join(map(re.escape, names)) + r")(?![a-z0-9_-])")
+    out, at = [], 0
+    for found in pattern.finditer(text):
+        if found.start() > at:
+            out.append((text[at:found.start()], base))
+        out.append((found.group(1) + found.group(2), name_attr(order, found.group(2), bold=False)))
+        at = found.end()
+    if at < len(text):
+        out.append((text[at:], base))
+    return out or [(text, base)]
+
+
+EVENTS = {"joined": ("→", "joined"), "left": ("←", "left"), "was removed": ("←", "removed")}
+
+
+def event_line(order, verb, names, when, width):
+    dim = curses.A_DIM
+    mark, word = EVENTS[verb]
+    parts = [("  " + mark + " ", dim)]
+    used = 4 + len(word) + len(when) + 4
+    for i, name in enumerate(names):
+        rest = len(names) - i
+        if i and used + len(name) + 12 > width:
+            parts.append((f" and {rest} more", dim))
+            break
+        if i:
+            parts.append((", ", dim))
+            used += 2
+        parts.append((name, name_attr(order, name, bold=False)))
+        used += len(name)
+    parts.append((" " + word, dim))
+    parts.append(("  " + when, dim))
+    return parts
+
+
+def day_label(day):
+    try:
+        date = datetime.date.fromisoformat(day)
+    except ValueError:
+        return day
+    gap = (datetime.date.today() - date).days
+    if gap == 0:
+        return "Today"
+    if gap == 1:
+        return "Yesterday"
+    return f"{date.day} {date.strftime('%b')}" + ("" if date.year == datetime.date.today().year else f" {date.year}")
+
+
+def body_lines(chat, width, order):
+    kinds = chat.kinds()
+    seen_day = None
+    out = []
+    last = None
+    dim = curses.A_DIM
+    measure = max(20, min(width - 4, 88))
+    run = None
+    mine = [msg["row"] for msg in chat.messages(chat.channel) if msg.get("who") == "me"]
+    newest = mine[-1] if mine else None
+
+    def flush():
+        nonlocal run
+        if run:
+            out.append(event_line(order, run[0], run[1], run[2], width))
+            run = None
+
+    for msg in chat.messages(chat.channel):
+        if seen_day is not None and msg["day"] != seen_day:
+            flush()
+            out.append([])
+            out.append([("  ── " + day_label(msg["day"]) + " ──", dim)])
+            last = None
+        seen_day = msg["day"]
+        if "system" in msg:
+            found = JOINED.match(msg["system"])
+            if not found:
+                flush()
+                out.append([("  " + msg["system"].strip() + "  " + msg["when"], dim)])
+                last = None
+                continue
+            name, verb = found.group(1), found.group(2)
+            if run and run[0] == verb:
+                if name not in run[1]:
+                    run[1].append(name)
+                run[2] = msg["when"]
+            else:
+                flush()
+                if last is not None or not out:
+                    out.append([])
+                run = [verb, [name], msg["when"]]
+            last = None
+            continue
+        flush()
+        if msg["who"] != last:
+            out.append([])
+            mark, tint = logo(kinds.get(msg["who"], ""))
+            head = [(mark + " ", tint)] if mark else []
+            model = msg["model"]
+            tag = [(f" ({model})", dim)] if model else []
+            out.append(head + [(msg["who"], name_attr(order, msg["who"]))] + tag + [("  " + msg["when"], dim)])
+            last = msg["who"]
+        bar = ("▎ ", name_attr(order, msg["who"], bold=False)) if msg["who"] != "me" else ("  ", 0)
+        for line in msg["lines"]:
+            wrapped = textwrap.wrap(line, measure, replace_whitespace=False, drop_whitespace=False) or [""]
+            for i, part in enumerate(wrapped):
+                out.append([bar] + marked(order, part.lstrip() if i else part.rstrip()))
+        if msg["row"] == newest and msg["who"] == "me":
+            note = chat.receipt(msg)
+            if note:
+                out.append([("  " + note, dim)])
+    flush()
+    return out
+
+
+def put_parts(win, y, x, parts):
+    for text, attr in parts:
+        put(win, y, x, text, attr)
+        x += len(text)
+
+
+def draw(scr, chat):
+    scr.erase()
+    height, width = scr.getmaxyx()
+    side = (SIDEBAR + 12 if width >= 130 else SIDEBAR) if width >= 72 else 0
+    dim = curses.A_DIM
+    order = palette(chat)
+    if side:
+        names = chat.channels()
+        people = chat.members(chat.channel)
+        listed = chat.others.get(chat.channel, [])
+        step = 1
+        put(scr, 0, 1, "CHANNELS", dim)
+        row = 1
+        for name in names:
+            count = len(chat.messages(name))
+            unread = count - chat.seen.get(name, count) if name != chat.channel else 0
+            label = "# " + name + (f"  {unread}" if unread > 0 else "")
+            attr = curses.A_REVERSE | curses.A_BOLD if name == chat.channel else (curses.A_BOLD if unread > 0 else 0)
+            put(scr, row, 1, label.ljust(side - 3)[: side - 3], attr)
+            row += step
+        row += 3 - step
+        put(scr, row, 1, "MEMBERS", dim)
+        row += 1
+        put(scr, row, 1, "● me", curses.A_BOLD)
+        row += step
+        states = chat.states.get(chat.channel, {})
+        kinds = chat.kinds()
+        for name in people:
+            state = states.get(name, "")
+            dot = SPIN[int(time.time() * 8) % len(SPIN)] if state == "working" else DOTS.get(state, "○")
+            color = {"working": WARN, "blocked": BAD, "error": BAD, "gone": BAD}.get(state, GOOD if state in ("idle", "done") else 0)
+            put(scr, row, 1, dot, curses.color_pair(color))
+            mark, tint = logo(kinds.get(name, ""))
+            put(scr, row, 3, mark, tint)
+            at = 5 if mark else 3
+            shown = name[: side - 8]
+            put(scr, row, at, shown, name_attr(order, name))
+            model = chat.models.get(chat.channel, {}).get(name, "")
+            if model and at + len(shown) + len(model) + 4 < side:
+                put(scr, row, at + len(shown) + 1, f"({model})", dim)
+            row += step
+        if listed:
+            row += 3 - step
+            put(scr, row, 1, "REMOVED" if chat.channel == "general" else "OTHER AGENTS", dim)
+            row += 1
+            for i, other in enumerate(listed, 1):
+                mark, tint = logo("agy" if other[1] in ("agy", "antigravity", "gemini") else other[1].replace("-code", ""))
+                put(scr, row, 1, str(i), dim)
+                put(scr, row, 3, mark or "·", tint)
+                put(scr, row, 5, other[2][: side - 8], 0)
+                row += step
+            put(scr, row + 2 - step, 1, "/invite N to add one", dim)
+        elif chat.channel == "general" and not people:
+            row += 3 - step
+            put(scr, row, 1, "every running agent", dim)
+            put(scr, row + 1, 1, "joins here by itself", dim)
+        if chat.paused():
+            put(scr, height - 2, 1, " DELIVERY PAUSED ", curses.color_pair(BAD) | curses.A_REVERSE)
+        for y in range(height):
+            put(scr, y, side - 1, "│", dim)
+    left = side + 1 if side else 0
+    main = width - left
+    count = len(chat.members(chat.channel))
+    put(scr, 0, left, "# " + chat.channel, curses.A_BOLD)
+    put(scr, 0, left + len(chat.channel) + 4, f"{count} agent{'s' if count != 1 else ''} + you", dim)
+    put(scr, 1, left, "─" * (main - 1), dim)
+    lines = body_lines(chat, main, order)
+    room = max(1, height - 6)
+    chat.scroll = max(0, min(chat.scroll, max(0, len(lines) - room)))
+    end = len(lines) - chat.scroll
+    view = lines[max(0, end - room):end]
+    if not lines:
+        put(scr, 3, left + 2, "No messages yet. Type a message, or / for commands.", dim)
+        if count == 0:
+            put(scr, 4, left + 2, "No agent is in this channel yet." if chat.channel == "general" else "No agent is in this channel. Type /invite all, or /invite N for one agent.", dim)
+    for i, parts in enumerate(view):
+        put_parts(scr, 2 + i, left, parts)
+    if chat.scroll:
+        put(scr, height - 4, left, f"↓ {chat.scroll} more lines below (PgDn)", dim)
+    listed = chat.menu()
+    if listed:
+        top = height - 3 - len(listed)
+        chosen = listed[chat.pick % len(listed)]
+        for i, name in enumerate(listed):
+            y = top + i
+            if y < 2:
+                continue
+            put(scr, y, left, " " * (main - 1))
+            on = name == chosen
+            put(scr, y, left, "❯ " if on else "  ", curses.A_BOLD)
+            put(scr, y, left + 2, name, curses.A_BOLD if on else 0)
+            put(scr, y, left + 3 + len(name), COMMANDS[name], dim)
+            put(scr, y, left + 30, ABOUT[name], 0 if on else dim)
+    put(scr, height - 3, left, "─" * (main - 1), dim)
+    prompt = "> "
+    room = max(5, main - len(prompt) - 2)
+    start = max(0, chat.cursor - room + 1)
+    put(scr, height - 2, left, prompt, curses.A_BOLD)
+    shown = chat.buffer[start:start + room].replace("\n", "⏎")
+    put(scr, height - 2, left + len(prompt), shown)
+    put(scr, height - 2, left + len(prompt) + len(shown), chat.ghost()[: max(0, room - len(shown))], dim)
+    count = chat.choice()[3]
+    more = f"→ accept · ↑↓ other choices ({chat.pick % count + 1} of {count})" if count > 1 and not listed else ""
+    if "\n" in chat.buffer:
+        more = f"{chat.buffer.count(chr(10)) + 1} lines · Enter sends them as one message · Ctrl-U clears"
+    put(scr, height - 1, left, chat.note or more or HINT, dim)
+    try:
+        scr.move(height - 2, left + len(prompt) + chat.cursor - start)
+    except curses.error:
+        pass
+    scr.refresh()
+    chat.seen[chat.channel] = len(chat.messages(chat.channel))
+    chat.dirty = False
+
+
+def word_left(text, at):
+    while at and text[at - 1] == " ":
+        at -= 1
+    while at and text[at - 1] != " ":
+        at -= 1
+    return at
+
+
+def word_right(text, at):
+    while at < len(text) and text[at] == " ":
+        at += 1
+    while at < len(text) and text[at] != " ":
+        at += 1
+    return at
+
+
+def alt_key(chat, ch):
+    name = curses.keyname(ch) if isinstance(ch, int) else b""
+    if ch in ("\x7f", "\b", "\x17") or ch == curses.KEY_BACKSPACE:
+        at = word_left(chat.buffer, chat.cursor)
+        chat.buffer = chat.buffer[:at] + chat.buffer[chat.cursor:]
+        chat.cursor = at
+    elif ch == "d":
+        chat.buffer = chat.buffer[: chat.cursor] + chat.buffer[word_right(chat.buffer, chat.cursor):]
+    elif ch == "b" or ch == curses.KEY_LEFT or name in (b"kLFT3", b"kLFT5"):
+        chat.cursor = word_left(chat.buffer, chat.cursor)
+    elif ch == "f" or ch == curses.KEY_RIGHT or name in (b"kRIT3", b"kRIT5"):
+        chat.cursor = word_right(chat.buffer, chat.cursor)
+    chat.pick = 0
+    chat.dirty = True
+
+
+def paste(scr, chat):
+    end = "\x1b[201~"
+    text = ""
+    scr.timeout(300)
+    try:
+        while not text.endswith(end):
+            ch = scr.get_wch()
+            if isinstance(ch, str):
+                text += ch
+            elif ch == curses.KEY_ENTER:
+                text += "\n"
+    except curses.error:
+        pass
+    if text.endswith(end):
+        text = text[: -len(end)]
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ").strip("\n")
+    text = "".join(ch for ch in text if ch == "\n" or ch.isprintable())
+    chat.buffer = chat.buffer[: chat.cursor] + text + chat.buffer[chat.cursor:]
+    chat.cursor += len(text)
+    chat.pick = 0
+    chat.note = ""
+    chat.dirty = True
+
+
+def escape(scr, chat):
+    scr.timeout(40)
+    try:
+        ch = scr.get_wch()
+        if ch != "[":
+            alt_key(chat, ch)
+            return
+        code = ""
+        while len(code) < 8:
+            ch = scr.get_wch()
+            if not isinstance(ch, str):
+                break
+            code += ch
+            if ch.isalpha() or ch == "~":
+                break
+        if code == "200~":
+            paste(scr, chat)
+        elif code in ("1;3D", "1;5D"):
+            alt_key(chat, "b")
+        elif code in ("1;3C", "1;5C"):
+            alt_key(chat, "f")
+    except curses.error:
+        pass
+    finally:
+        scr.timeout(250)
+
+
+def key(chat, ch):
+    if ch == "\x17" or (isinstance(ch, int) and curses.keyname(ch) in (b"kLFT3", b"kLFT5", b"kRIT3", b"kRIT5")):
+        alt_key(chat, ch)
+        return
+    if isinstance(ch, str):
+        if ch in ("\n", "\r") and chat.menu():
+            listed = chat.menu()
+            chosen = listed[chat.pick % len(listed)]
+            chat.pick = 0
+            if COMMANDS[chosen]:
+                chat.buffer = chosen + " "
+                chat.cursor = len(chat.buffer)
+            else:
+                chat.buffer, chat.cursor = "", 0
+                chat.command(chosen)
+        elif ch in ("\n", "\r"):
+            text = chat.buffer.strip()
+            chat.buffer, chat.cursor, chat.scroll = "", 0, 0
+            if text.startswith("/") and "\n" not in text:
+                chat.command(text)
+            elif text:
+                chat.send(text)
+        elif ch in ("\x7f", "\b"):
+            if chat.cursor:
+                chat.buffer = chat.buffer[: chat.cursor - 1] + chat.buffer[chat.cursor:]
+                chat.cursor -= 1
+                chat.pick = 0
+        elif ch == "\t" and chat.menu():
+            chat.complete()
+        elif ch == "\t":
+            chat.step(1)
+        elif ch == "\x15":
+            chat.buffer, chat.cursor = "", 0
+        elif ch == "\x01":
+            chat.cursor = 0
+        elif ch == "\x05":
+            chat.cursor = len(chat.buffer)
+        elif ch.isprintable():
+            chat.buffer = chat.buffer[: chat.cursor] + ch + chat.buffer[chat.cursor:]
+            chat.cursor += 1
+            chat.note = ""
+            chat.pick = 0
+    elif ch == curses.KEY_BACKSPACE:
+        key(chat, "\x7f")
+    elif ch == curses.KEY_BTAB:
+        chat.step(-1)
+    elif ch == curses.KEY_LEFT:
+        chat.cursor = max(0, chat.cursor - 1)
+    elif ch == curses.KEY_RIGHT:
+        if chat.cursor == len(chat.buffer) and chat.choice()[2]:
+            chat.complete()
+        else:
+            chat.cursor = min(len(chat.buffer), chat.cursor + 1)
+    elif ch == curses.KEY_HOME:
+        chat.cursor = 0
+    elif ch == curses.KEY_END:
+        chat.cursor = len(chat.buffer)
+    elif ch == curses.KEY_DOWN:
+        chat.pick += 1
+    elif ch == curses.KEY_UP:
+        chat.pick -= 1
+    elif ch == curses.KEY_PPAGE:
+        chat.scroll += 10
+    elif ch == curses.KEY_NPAGE:
+        chat.scroll = max(0, chat.scroll - 10)
+    chat.dirty = True
+
+
+def loop(scr, chat):
+    curses.use_default_colors()
+    rich = curses.COLORS >= 256
+    names = (141, 75, 114, 215, 204, 80, 221, 110) if rich else (curses.COLOR_MAGENTA, curses.COLOR_BLUE, curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN, curses.COLOR_MAGENTA, curses.COLOR_BLUE)
+    for i, color in enumerate(names, 1):
+        curses.init_pair(i, color, -1)
+    for pair, color in ((GOOD, curses.COLOR_GREEN), (WARN, curses.COLOR_YELLOW), (BAD, curses.COLOR_RED)):
+        curses.init_pair(pair, color, -1)
+    for pair, color in ((14, 173 if rich else curses.COLOR_YELLOW), (15, 252 if rich else curses.COLOR_WHITE), (16, 75 if rich else curses.COLOR_BLUE)):
+        curses.init_pair(pair, color, -1)
+    scr.timeout(250)
+    if hasattr(curses, "set_escdelay"):
+        curses.set_escdelay(25)
+    sys.stdout.write("\x1b[?2004h")
+    sys.stdout.flush()
+    threading.Thread(target=chat.watch_states, daemon=True).start()
+    while chat.alive:
+        for name in chat.channels():
+            chat.seen.setdefault(name, len(chat.messages(name)))
+        if "working" in chat.states.get(chat.channel, {}).values():
+            chat.dirty = True
+        if chat.dirty:
+            draw(scr, chat)
+        try:
+            ch = scr.get_wch()
+        except curses.error:
+            continue
+        except KeyboardInterrupt:
+            break
+        if ch == curses.KEY_RESIZE:
+            chat.dirty = True
+        elif ch == "\x1b":
+            escape(scr, chat)
+        else:
+            key(chat, ch)
+
+
+def main():
+    first = (sys.argv[1] if len(sys.argv) > 1 else "general").lstrip("#")
+    if not NAME_OK.match(first):
+        sys.exit("zeppelin: channel names use a-z, 0-9, - and _")
+    locale.setlocale(locale.LC_ALL, "")
+    chat = Chat(first)
+    try:
+        curses.wrapper(loop, chat)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\x1b[?2004l")
+        sys.stdout.flush()
+
+
+main()

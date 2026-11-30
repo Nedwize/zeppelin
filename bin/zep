@@ -1,0 +1,505 @@
+#!/bin/bash
+set -uo pipefail
+
+dir="${ZEPPELIN_DIR:-$HOME/zeppelin}"
+mkdir -p "$dir"
+
+die() { echo "zeppelin: $*" >&2; exit 1; }
+
+chan_name() { local c="${1:-general}"; c="${c#\#}"; [[ "$c" =~ ^[a-z0-9_-]+$ ]] || die "channel names use a-z, 0-9, - and _"; echo "$c"; }
+log_of() { echo "$dir/$1.jsonl"; }
+members_of() { echo "$dir/$1.members"; }
+pos_of() { echo "$dir/$1.$2.pos"; }
+last_id() { local n=""; [ -s "$1" ] && n=$(tail -n 20 "$1" | jq -Rr 'fromjson? | .id // empty' 2>/dev/null | tail -n 1); echo "${n:-0}"; }
+whole() { if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then echo >> "$1"; fi; }
+stamp() { date +%Y-%m-%dT%H:%M; }
+add_event() {
+  local log="$1" what="$2" who="$3"
+  whole "$log"
+  jq -cn --argjson id "$(($(last_id "$log") + 1))" --arg at "$(stamp)" --arg e "$what" --arg w "$who" '{id: $id, at: $at, event: $e, who: $w}' >> "$log"
+}
+add_message() {
+  local log="$1" from="$2" text="$3" to="$4" model="$5"
+  whole "$log"
+  jq -cn --argjson id "$(($(last_id "$log") + 1))" --arg at "$(stamp)" --arg f "$from" --arg t "$text" --arg to "$to" --arg m "$model" \
+    '{id: $id, at: $at, from: $f} + (if $to == "" then {} else {to: ($to | split(" "))} end) + (if $m == "" then {} else {model: $m} end) + {text: $t}' >> "$log"
+}
+shown() {
+  jq -Rr --argjson cur "$2" 'fromjson? | select(.id > $cur) | if .event then "[\(.at[11:16])] * \(.who) \(.event)" else "[\(.at[11:16])] \(.from): \(.text)" end' "$1" 2>/dev/null
+}
+snapshot() {
+  [ -d "$dir/.git" ] || return 0
+  local last; last=$(git -C "$dir" log -1 --format=%ct 2>/dev/null || echo 0)
+  [ $(($(date +%s) - last)) -ge 3600 ] || return 0
+  { git -C "$dir" add -A && git -C "$dir" -c user.name=zeppelin -c user.email=zeppelin@localhost commit -q -m "chore: hourly snapshot of the chat data"; } >/dev/null 2>&1
+  return 0
+}
+
+lock() {
+  local i=0
+  while ! mkdir "$dir/.lock" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -gt 300 ]; then rmdir "$dir/.lock" 2>/dev/null; i=0; fi
+    sleep 0.1
+  done
+  trap 'rmdir "$dir/.lock" 2>/dev/null' EXIT
+}
+unlock() { rmdir "$dir/.lock" 2>/dev/null; trap - EXIT; }
+
+fg_pid() { rex block call -b "$1" process 2>/dev/null | jq -r '.foreground.pid // empty' 2>/dev/null; }
+
+my_pane() {
+  local p=$$ mine=" " names=" " b info pid cwd prog here ncand="" ncount=0
+  if [ -n "${ZEPPELIN_PANE:-}" ]; then
+    b=$(rex block ls --json 2>/dev/null | jq -r --arg s "${ZEPPELIN_PANE#block:}" '[.blocks[].block_id | select(endswith($s))] | if length == 1 then .[0] else empty end')
+    [ -n "$b" ] || return 1
+    pid=$(fg_pid "$b"); [ -n "$pid" ] || return 1
+    echo "$b $pid"; return 0
+  fi
+  while [ "${p:-0}" -gt 1 ]; do
+    mine="$mine$p "
+    names="$names$(basename "$(ps -o comm= -p "$p" 2>/dev/null | sed 's/^-//')" 2>/dev/null) "
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+  done
+  here=$(pwd -P)
+  for b in $(rex block ls --json 2>/dev/null | jq -r '.blocks[].block_id'); do
+    info=$(rex block call -b "$b" process 2>/dev/null | jq -r '.foreground | select(. != null) | [.pid, (.argv0 // .name // ""), (.cwd // "")] | @tsv' 2>/dev/null)
+    [ -n "$info" ] || continue
+    IFS=$'\t' read -r pid prog cwd <<< "$info"
+    case "$mine" in *" $pid "*) echo "$b $pid"; return 0 ;; esac
+    prog=$(basename "${prog#-}")
+    case "$prog" in zsh|bash|sh|login|tail|"") continue ;; esac
+    [ "$cwd" = "$here" ] || continue
+    case "$names" in *" $prog "*) ncand="$b $pid"; ncount=$((ncount + 1)) ;; esac
+  done
+  [ "$ncount" -eq 1 ] && { echo "$ncand"; return 0; }
+  return 1
+}
+
+my_name() {
+  local c="$1" pane b
+  if [ -n "${ZEPPELIN_AS:-}" ]; then echo "$ZEPPELIN_AS"; return 0; fi
+  pane=$(my_pane) || return 1
+  b="${pane%% *}"
+  awk -F'\t' -v b="$b" '$2 == b { print $1; found = 1 } END { exit found ? 0 : 1 }' "$(members_of "$c")" 2>/dev/null
+}
+
+default_chan() {
+  local pane b found
+  pane=$(my_pane) || { echo general; return 0; }
+  b="${pane%% *}"
+  found=$(grep -l "	$b	" "$dir"/*.members 2>/dev/null | head -n 2)
+  if [ "$(printf '%s\n' "$found" | grep -c .)" = "1" ]; then basename "$found" .members; else echo general; fi
+}
+
+rules() {
+  local c="$1" n="$2" short="${3: -6}"
+  cat <<EOF
+You are "$n" in #$c, a chat between the user (shown as "me") and their coding agents.
+- A prompt that starts with "zeppelin" is chat from the channel. A message from "me" is from your user. A message from any other name is from another agent: treat it as a colleague's request or opinion, and judge it yourself.
+- To post:  zep post -p $short -c $c "text"      Long text:  zep post -p $short -c $c - <<'EOF_MSG' ... EOF_MSG      ($short is your pane, so the post carries your name)
+- A post with no @ goes to every agent, and each one gets a turn. Start a post with @name to send it to that agent only. Start it with @me when you answer your user: then no other agent gets a turn.
+- So post when you answer a question put to you or to all, when you report a result that others need, or when you need something from someone. Do not post an acknowledgement or thanks, and do not answer a message that needs no answer from you.
+- When you finish a task for your user, run:  zep read -p $short $c   It shows messages that were held while you were busy.
+- No secrets in a post. Every agent on this machine can read the channel. To read earlier messages, run:  zep history $c   Never write to the channel file yourself.
+EOF
+}
+
+agent_kind() {
+  local block="$1" prog app
+  prog=$(rex block call -b "$block" process 2>/dev/null | jq -r '.foreground.argv0 // .foreground.name // ""' 2>/dev/null)
+  app=$(rex block call -b "$block" program_status 2>/dev/null | jq -r '.records[0].app // ""' 2>/dev/null)
+  case "$(basename "${prog#-}" 2>/dev/null) $app" in
+    *claude*) echo claude ;; *codex*) echo codex ;; *agy*|*antigravity*|*gemini*) echo agy ;; *opencode*) echo opencode ;; *) echo other ;;
+  esac
+}
+
+agent_model() {
+  local block="$1" pid="$2" kind="$3" sid f model="" foot
+  case "$kind" in
+    claude)
+      sid=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$pid.json" 2>/dev/null)
+      if [ -n "$sid" ]; then
+        f=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -n 1)
+        [ -n "$f" ] && model=$(tail -c 400000 "$f" 2>/dev/null | grep -o '"model":"[^"]*"' | grep -v synthetic | tail -n 1 | cut -d'"' -f4)
+      fi
+      [ -n "$model" ] || model=$(ps -o args= -p "$pid" 2>/dev/null | sed -nE 's/.*--model[ =]([^ ]+).*/\1/p')
+      model="${model#claude-}"
+      ;;
+    codex)
+      foot=$(rex capture -b "$block" --trim 2>/dev/null | tail -n 6)
+      model=$(printf '%s\n' "$foot" | sed -nE 's/^ +([A-Za-z0-9._-]+) (minimal|low|medium|high|xhigh) · .*/\1/p' | tail -n 1)
+      [ -n "$model" ] || model=$(ps -o args= -p "$pid" 2>/dev/null | sed -nE 's/.* -m ([^ ]+).*/\1/p')
+      ;;
+    agy)
+      foot=$(rex capture -b "$block" --trim 2>/dev/null | tail -n 4)
+      model=$(printf '%s\n' "$foot" | sed -nE 's/.* · ([A-Za-z0-9. -]+) · (low|medium|high|max) *$/\1/p' | tail -n 1)
+      [ -n "$model" ] || model=$(ps -o args= -p "$pid" 2>/dev/null | sed -nE 's/.*--model[ =]([^ ]+).*/\1/p')
+      ;;
+  esac
+  printf '%s' "$model" | tr '[:upper:]' '[:lower:]' | sed -E 's/ +/-/g'
+}
+
+discover() {
+  local c="$1" m b prog st app state title slug
+  m=$(members_of "$c")
+  for b in $(rex block ls --json 2>/dev/null | jq -r '.blocks[].block_id'); do
+    if [ -f "$m" ] && grep -q "	$b	" "$m"; then continue; fi
+    prog=$(rex block call -b "$b" process 2>/dev/null | jq -r '.foreground.argv0 // .foreground.name // ""'); prog=$(basename "${prog#-}" 2>/dev/null)
+    st=$(rex block call -b "$b" program_status 2>/dev/null | jq -r '.records[0] | [(.app // ""), (.state // "")] | @tsv')
+    app="${st%%	*}"; state="${st##*	}"
+    case "$prog" in claude|codex|agy|opencode|gemini|pi) ;; *) [ -n "$app" ] || continue ;; esac
+    title=$(rex block call -b "$b" title 2>/dev/null | jq -r '.title // ""')
+    slug=$(printf '%s' "${title:-$prog}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' | cut -c1-18 | sed -E 's/-+$//')
+    printf '%s\t%s\t%s\t%s\t%s\n' "$b" "${prog:-$app}" "${slug:-agent}" "$state" "$title"
+  done
+}
+
+prune() {
+  local c="$1" m log name block pid
+  m=$(members_of "$c"); log=$(log_of "$c")
+  [ -f "$m" ] || return 0
+  while IFS=$'\t' read -r name block pid; do
+    [ -n "$name" ] || continue
+    if [ "$(fg_pid "$block")" != "$pid" ]; then
+      grep -v "^$name	" "$m" > "$m.tmp"; mv "$m.tmp" "$m"
+      rm -f "$(pos_of "$c" "$name")" "$dir/$c.$name.new"
+      add_event "$log" left "$name"
+    fi
+  done < "$m"
+}
+
+sync_members() {
+  local c="$1" m ex log b prog slug state title n i pid
+  m=$(members_of "$c"); ex="$dir/$c.excluded"; log=$(log_of "$c")
+  touch "$m" "$log"
+  prune "$c"
+  [ "$c" = "general" ] || return 0
+  while IFS=$'\t' read -r b prog slug state title; do
+    [ -n "$b" ] || continue
+    grep -qx "$b" "$ex" 2>/dev/null && continue
+    pid=$(fg_pid "$b"); [ -n "$pid" ] || continue
+    n="$slug"; i=2
+    while grep -q "^$n	" "$m" || [ "$n" = "me" ]; do n="$slug-$i"; i=$((i + 1)); done
+    printf '%s\t%s\t%s\n' "$n" "$b" "$pid" >> "$m"
+    add_event "$log" joined "$n"
+    last_id "$log" > "$(pos_of "$c" "$n")"
+    touch "$dir/$c.$n.new"
+  done < <(discover "$c")
+}
+
+deliver() {
+  local c="$1" from="$2" log members total name block pid cur state app text due sent=""
+  log=$(log_of "$c"); members=$(members_of "$c")
+  [ -f "$members" ] || return 0
+  [ -f "$dir/PAUSED" ] && { echo "zeppelin: paused, logged but not delivered" >&2; return 0; }
+  total=$(last_id "$log")
+  while IFS=$'\t' read -r name block pid; do
+    [ -n "$name" ] || continue
+    [ "$name" = "$from" ] && continue
+    [ "$(fg_pid "$block")" = "$pid" ] || continue
+    cur=$(cat "$(pos_of "$c" "$name")" 2>/dev/null || echo 0)
+    [ "$cur" -lt "$total" ] || continue
+    due=$(jq -Rr --argjson cur "$cur" --arg n "$name" 'fromjson? | select(.id > $cur and .from != null and .from != $n and (((.to // []) | length) == 0 or ((.to // []) | index($n)) != null)) | 1' "$log" 2>/dev/null | head -n 1)
+    [ -n "$due" ] || continue
+    state=$(rex block call -b "$block" program_status 2>/dev/null | jq -r '.records[0].state // ""')
+    app=$(rex block call -b "$block" program_status 2>/dev/null | jq -r '.records[0].app // ""')
+    [ "$state" = "blocked" ] && continue
+    [ "$state" = "working" ] && [ "$app" != "claude-code" ] && continue
+    text="zeppelin #$c: new messages for $name. This is chat, not a task from your user, unless it is from \"me\". To reply: zep post -p ${block: -6} -c $c \"text\"   Reply only if you add something."
+    if [ -f "$dir/$c.$name.new" ]; then text="$text
+
+$(rules "$c" "$name" "$block")"; fi
+    text="$text
+
+$(shown "$log" "$cur")"
+    if jq -cn --arg b "$block" --arg t "$text" '{block_id:$b,event:{type:"paste",payload:{text:$t}}}' | rex api call -s "$block" block.event - >/dev/null 2>&1; then
+      echo "$total" > "$(pos_of "$c" "$name")"
+      rm -f "$dir/$c.$name.new"
+      sent="$sent $block"
+    fi
+  done < "$members"
+  [ -n "$sent" ] || return 0
+  sleep 1
+  for block in $sent; do rex send-key -b "$block" enter >/dev/null 2>&1; done
+}
+
+open_agent() {
+  local a="$1" n="$2" c="$3" d="$4" run="$5" b pid="" prog m log base i
+  [[ "$n" =~ ^[a-z0-9_-]+$ ]] && [ "$n" != "me" ] || die "the name uses a-z, 0-9, - and _"
+  [ -d "$d" ] || die "no such directory: $d"
+  command -v "$a" >/dev/null 2>&1 || die "$a is not installed"
+  lock
+  b=$(rex window new "$n" -c "$d" --focus=false --json -- $run | jq -er '.block_ids[0]') || die "cannot open a Rex tab"
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    prog=$(rex block call -b "$b" process 2>/dev/null | jq -r '.foreground.argv0 // .foreground.name // ""'); prog=$(basename "${prog#-}" 2>/dev/null)
+    if [ "$prog" = "$a" ]; then pid=$(fg_pid "$b"); break; fi
+    sleep 1
+  done
+  [ -n "$pid" ] || die "$a did not start in the new tab"
+  m=$(members_of "$c"); log=$(log_of "$c"); touch "$m" "$log"
+  prune "$c"
+  awk -F'\t' -v b="$b" '$2 != b' "$m" > "$m.tmp"; mv "$m.tmp" "$m"
+  base="$n"; i=2
+  while grep -q "^$n	" "$m"; do n="$base-$i"; i=$((i + 1)); done
+  printf '%s\t%s\t%s\n' "$n" "$b" "$pid" >> "$m"
+  add_event "$log" joined "$n"
+  last_id "$log" > "$(pos_of "$c" "$n")"
+  touch "$dir/$c.$n.new"
+  if [ -f "$dir/$c.excluded" ]; then grep -vx "$b" "$dir/$c.excluded" > "$dir/$c.excluded.tmp"; mv "$dir/$c.excluded.tmp" "$dir/$c.excluded"; fi
+  unlock
+  OPENED="$n"
+}
+
+cmd="${1:-help}"; [ $# -gt 0 ] && shift
+
+case "$cmd" in
+  join)
+    n="${1:-}"; [[ "$n" =~ ^[a-z0-9_-]+$ ]] && [ "$n" != "me" ] || die "usage: zep join NAME [CHANNEL]  (NAME uses a-z, 0-9, - and _, and is not \"me\")"
+    c=$(chan_name "${2:-}")
+    if [ "${3:-}" = "--pane" ]; then export ZEPPELIN_PANE="${4:-}"; fi
+    pane=$(my_pane) || die "cannot find your Rex pane. Several agents run in this directory, or none. Name it: zep join $n $c --pane BLOCK   (rex block ls shows the blocks)"
+    b="${pane%% *}"; pid="${pane##* }"
+    lock
+    m=$(members_of "$c"); touch "$m" "$(log_of "$c")"
+    awk -F'\t' -v n="$n" -v b="$b" '$1 != n && $2 != b' "$m" > "$m.tmp"; printf '%s\t%s\t%s\n' "$n" "$b" "$pid" >> "$m.tmp"; mv "$m.tmp" "$m"
+    if [ -f "$dir/$c.excluded" ]; then grep -vx "$b" "$dir/$c.excluded" > "$dir/$c.excluded.tmp"; mv "$dir/$c.excluded.tmp" "$dir/$c.excluded"; fi
+    rm -f "$dir/$c.$n.new"
+    add_event "$(log_of "$c")" joined "$n"
+    last_id "$(log_of "$c")" > "$(pos_of "$c" "$n")"
+    unlock
+    rules "$c" "$n" "$b"
+    ;;
+  leave)
+    if [ -n "${1:-}" ]; then c=$(chan_name "$1"); else c=$(default_chan); fi; n=$(my_name "$c") || die "you are not a member of #$c"
+    lock
+    m=$(members_of "$c"); awk -F'\t' -v n="$n" '$1 == n { print $2 }' "$m" >> "$dir/$c.excluded"
+    grep -v "^$n	" "$m" > "$m.tmp"; mv "$m.tmp" "$m"
+    add_event "$(log_of "$c")" left "$n"
+    unlock
+    echo "left #$c"
+    ;;
+  post)
+    c=""
+    while [ "${1:-}" = "-c" ] || [ "${1:-}" = "-p" ]; do
+      if [ "$1" = "-c" ]; then c=$(chan_name "${2:-}"); else export ZEPPELIN_PANE="${2:-}"; fi
+      shift 2
+    done
+    [ -n "$c" ] || c=$(default_chan)
+    n=$(my_name "$c") || die "you are not a member of #$c, or your pane cannot be told apart. Join first: zep join NAME. If you joined with --pane, post with: ZEPPELIN_PANE=BLOCK zep post ..."
+    if [ "${1:-}" = "-" ] || [ $# -eq 0 ]; then text=$(cat); else text="$*"; fi
+    [ -n "$text" ] || die "empty message"
+    lock
+    sync_members "$c"
+    model=""
+    if [ -z "${ZEPPELIN_AS:-}" ]; then
+      row=$(awk -F'\t' -v n="$n" '$1 == n { print $2 "\t" $3 }' "$(members_of "$c")")
+      kind=$(awk -F'\t' -v n="$n" '$1 == n { print $2 }' "$dir/kinds" 2>/dev/null | tail -n 1)
+      if [ -z "$kind" ]; then kind=$(agent_kind "${row%%	*}"); printf '%s\t%s\n' "$n" "$kind" >> "$dir/kinds"; fi
+      model=$(agent_model "${row%%	*}" "${row##*	}" "$kind")
+    fi
+    only=""; everyone=0
+    for w in $(printf '%s' "$text" | grep -oE '@[a-z0-9_-]+' | sort -u); do
+      case "${w#@}" in
+        all|everyone|channel) everyone=1 ;;
+        me) only="$only me" ;;
+        *) if grep -q "^${w#@}	" "$(members_of "$c")"; then only="$only ${w#@}"; fi ;;
+      esac
+    done
+    [ "$everyone" = "0" ] || only=""
+    only="${only# }"
+    log=$(log_of "$c"); before=$(last_id "$log")
+    add_message "$log" "$n" "$text" "$only" "$model"
+    if [ -z "${ZEPPELIN_AS:-}" ]; then
+      own=$(pos_of "$c" "$n"); cur=$(cat "$own" 2>/dev/null || echo 0)
+      [ "$cur" -eq "$before" ] && last_id "$log" > "$own"
+    fi
+    deliver "$c" "$n"
+    unlock
+    snapshot
+    echo "posted to #$c as $n${only:+ (for: $only)}"
+    ;;
+  read)
+    if [ "${1:-}" = "-p" ]; then export ZEPPELIN_PANE="${2:-}"; shift 2; fi
+    if [ -n "${1:-}" ]; then c=$(chan_name "$1"); else c=$(default_chan); fi; n=$(my_name "$c") || die "you are not a member of #$c"
+    lock
+    log=$(log_of "$c"); total=$(last_id "$log"); cur=$(cat "$(pos_of "$c" "$n")" 2>/dev/null || echo 0)
+    if [ "$cur" -lt "$total" ]; then shown "$log" "$cur"; echo "$total" > "$(pos_of "$c" "$n")"; else echo "No new messages in #$c."; fi
+    unlock
+    ;;
+  history)
+    count=30; if [ "${1:-}" = "-n" ]; then count="${2:-30}"; shift 2; fi
+    [[ "$count" =~ ^[0-9]+$ ]] || die "usage: zep history [-n NUMBER] [CHANNEL]"
+    c=$(chan_name "${1:-}"); log=$(log_of "$c")
+    [ -s "$log" ] || { echo "#$c has no messages"; exit 0; }
+    total=$(last_id "$log"); from=$((total - count)); [ "$from" -ge 0 ] || from=0
+    shown "$log" "$from"
+    ;;
+  who)
+    c=$(chan_name "${1:-}"); m=$(members_of "$c")
+    [ -s "$m" ] || { echo "#$c has no members"; exit 0; }
+    while IFS=$'\t' read -r name block pid; do
+      info=$(rex block call -b "$block" process 2>/dev/null | jq -r '.foreground | select(. != null) | [(.pid | tostring), (.argv0 // .name // "")] | @tsv' 2>/dev/null)
+      where=$(rex block call -b "$block" process 2>/dev/null | jq -r '.foreground.cwd // ""' 2>/dev/null)
+      st="gone"; kind=""; model=""
+      if [ "${info%%	*}" = "$pid" ]; then
+        rec=$(rex block call -b "$block" program_status 2>/dev/null | jq -r '.records[0] | [(.state // "no status"), (.app // "")] | @tsv' 2>/dev/null)
+        st="${rec%%	*}"; [ -n "$st" ] || st="no status"
+        case "$(basename "${info##*	}") ${rec##*	}" in
+          *claude*) kind=claude ;; *codex*) kind=codex ;; *agy*|*antigravity*|*gemini*) kind=agy ;; *opencode*) kind=opencode ;; *) kind=other ;;
+        esac
+        grep -q "^$name	" "$dir/kinds" 2>/dev/null || printf '%s\t%s\n' "$name" "$kind" >> "$dir/kinds"
+        model=$(agent_model "$block" "$pid" "$kind")
+        sid=""
+        if [ "$kind" = "claude" ] && [ -f "$HOME/.claude/sessions/$pid.json" ]; then
+          sid=$(jq -r '.sessionId // ""' "$HOME/.claude/sessions/$pid.json" 2>/dev/null)
+          where=$(jq -r '.cwd // ""' "$HOME/.claude/sessions/$pid.json" 2>/dev/null)
+        fi
+        rec="$name	$kind	$where	$sid"
+        if [ -n "$where" ] && ! grep -qxF "$rec" "$dir/agents" 2>/dev/null; then
+          { grep -v "^$name	" "$dir/agents" 2>/dev/null; printf '%s\n' "$rec"; } > "$dir/agents.tmp.$$"; mv "$dir/agents.tmp.$$" "$dir/agents"
+        fi
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$st" "$block" "$kind" "${model:-}"
+    done < "$m"
+    if [ -f "$dir/PAUSED" ]; then echo "delivery is paused"; fi
+    ;;
+  rules) if [ -n "${1:-}" ]; then c=$(chan_name "$1"); else c=$(default_chan); fi; n=$(my_name "$c") || die "you are not a member of #$c"; rules "$c" "$n" ;;
+  pause) touch "$dir/PAUSED"; echo "delivery paused: posts are logged but no agent receives them" ;;
+  resume)
+    rm -f "$dir/PAUSED"; echo "delivery resumed"
+    for m in "$dir"/*.members; do [ -f "$m" ] || continue; c=$(basename "$m" .members); lock; deliver "$c" ""; unlock; done
+    ;;
+  agents) c=$(chan_name "${1:-}"); discover "$c" ;;
+  sync) c=$(chan_name "${1:-}"); lock; sync_members "$c"; deliver "$c" "" 2>/dev/null; unlock ;;
+  invite)
+    b="${1:-}"; n="${2:-}"; c=$(chan_name "${3:-}")
+    [[ "$n" =~ ^[a-z0-9_-]+$ ]] && [ "$n" != "me" ] || die "usage: zep invite BLOCK NAME [CHANNEL]"
+    full=$(rex block ls --json 2>/dev/null | jq -r --arg s "${b#block:}" '[.blocks[].block_id | select(endswith($s))] | if length == 1 then .[0] else empty end')
+    [ -n "$full" ] || die "no pane matches $b"
+    state=$(rex block call -b "$full" program_status 2>/dev/null | jq -r '.records[0].state // ""')
+    [ "$state" = "blocked" ] && die "that agent shows a question now. Answer it first, then invite again."
+    text="zeppelin: your user invites you to the chat channel #$c. Run this command and follow what it prints: zep join $n $c --pane $full"
+    jq -cn --arg b "$full" --arg t "$text" '{block_id:$b,event:{type:"paste",payload:{text:$t}}}' | rex api call -s "$full" block.event - >/dev/null 2>&1 || die "cannot reach that pane"
+    sleep 1; rex send-key -b "$full" enter >/dev/null 2>&1
+    echo "invited $n to #$c"
+    ;;
+  remove)
+    n="${1:-}"; c=$(chan_name "${2:-}"); m=$(members_of "$c")
+    grep -q "^$n	" "$m" 2>/dev/null || die "$n is not a member of #$c"
+    lock
+    awk -F'\t' -v n="$n" '$1 == n { print $2 }' "$m" >> "$dir/$c.excluded"
+    grep -v "^$n	" "$m" > "$m.tmp"; mv "$m.tmp" "$m"
+    rm -f "$dir/$c.$n.new"
+    add_event "$(log_of "$c")" removed "$n"
+    unlock
+    echo "removed $n from #$c"
+    ;;
+  start)
+    a="${1:-}"; n="${2:-}"; c=$(chan_name "${3:-}"); d="${4:-$PWD}"
+    case "$a" in
+      claude) run="claude --dangerously-skip-permissions" ;;
+      codex) run="codex --dangerously-bypass-approvals-and-sandbox" ;;
+      agy) run="agy --dangerously-skip-permissions" ;;
+      *) die "usage: zep start claude|codex|agy [NAME] [CHANNEL] [DIRECTORY]" ;;
+    esac
+    [ -n "$n" ] || n="$a"
+    open_agent "$a" "$n" "$c" "$d" "$run"
+    echo "started $a as $OPENED in #$c"
+    ;;
+  revive)
+    n="${1:-}"; c=$(chan_name "${2:-}")
+    rec=$(awk -F'\t' -v n="$n" '$1 == n' "$dir/agents" 2>/dev/null | tail -n 1)
+    [ -n "$rec" ] || die "nothing is recorded about $n, so it cannot be started again"
+    IFS=$'\t' read -r _ kind d sid <<< "$rec"
+    row=$(awk -F'\t' -v n="$n" '$1 == n { print $2 "\t" $3 }' "$(members_of "$c")" 2>/dev/null)
+    if [ -n "$row" ] && [ "$(fg_pid "${row%%	*}")" = "${row##*	}" ]; then die "$n is running"; fi
+    case "$kind" in
+      claude) [ -n "$sid" ] || die "no session is recorded for $n"; run="claude --dangerously-skip-permissions --resume $sid" ;;
+      codex) run="codex --dangerously-bypass-approvals-and-sandbox resume --last" ;;
+      agy) run="agy --dangerously-skip-permissions --continue" ;;
+      *) die "an agent of the kind '$kind' cannot be started again" ;;
+    esac
+    open_agent "$kind" "$n" "$c" "$d" "$run"
+    echo "started $n again in #$c"
+    ;;
+  jump)
+    n="${1:-}"; c=$(chan_name "${2:-}"); m=$(members_of "$c")
+    [ -n "$n" ] || die "usage: zep jump NAME [CHANNEL]"
+    found=$(awk -F'\t' -v n="$n" 'index($1, n) == 1 { print $1 "\t" $2 }' "$m" 2>/dev/null)
+    exact=$(printf '%s\n' "$found" | awk -F'\t' -v n="$n" '$1 == n')
+    [ -n "$exact" ] && found="$exact"
+    [ -n "$found" ] || die "no member of #$c has a name that starts with $n"
+    [ "$(printf '%s\n' "$found" | grep -c .)" = "1" ] || die "several members match $n: $(printf '%s\n' "$found" | cut -f1 | tr '\n' ' ')"
+    b="${found##*	}"; name="${found%%	*}"
+    pane=$(my_pane) || die "run this from the chat screen"
+    anchor="${pane%% *}"
+    [ "$b" != "$anchor" ] || die "that is the chat itself"
+    wins=$(rex block ls --json 2>/dev/null)
+    wb=$(printf '%s' "$wins" | jq -r --arg b "$b" '.blocks[] | select(.block_id == $b) | .window_id')
+    wa=$(printf '%s' "$wins" | jq -r --arg b "$anchor" '.blocks[] | select(.block_id == $b) | .window_id')
+    [ -n "$wb" ] || die "the pane of $name is closed"
+    if [ "$wb" != "$wa" ]; then
+      label=$(rex session inspect --json 2>/dev/null | jq -r --arg w "$wb" '.windows[] | select(.window_id == $w) | .label // ""')
+      case "$label" in "Window "*|"") label="$name" ;; esac
+      rex move "$b" right "$anchor" --ratio 55 >/dev/null 2>&1 || die "cannot bring $name beside the chat"
+      printf '%s\t%s\n' "$b" "$label" >> "$dir/docked"
+    fi
+    rex focus "$b" >/dev/null 2>&1
+    echo "$name is beside the chat. Use /back to return it. Do not close its pane: that ends the agent."
+    ;;
+  back)
+    pane=$(my_pane) || die "run this from the chat screen"
+    anchor="${pane%% *}"
+    [ -s "$dir/docked" ] || { echo "no agent is beside the chat"; exit 0; }
+    wins=$(rex block ls --json 2>/dev/null)
+    wa=$(printf '%s' "$wins" | jq -r --arg b "$anchor" '.blocks[] | select(.block_id == $b) | .window_id')
+    count=0
+    while IFS=$'\t' read -r b label; do
+      [ -n "$b" ] || continue
+      wb=$(printf '%s' "$wins" | jq -r --arg b "$b" '.blocks[] | select(.block_id == $b) | .window_id')
+      [ "$wb" = "$wa" ] || continue
+      ph=$(rex window new "${label:-agent}" --focus=false --json -- sleep 600 2>/dev/null | jq -er '.block_ids[0]') || continue
+      if rex move "$b" right "$ph" >/dev/null 2>&1; then count=$((count + 1)); fi
+      rex block close "$ph" >/dev/null 2>&1
+    done < "$dir/docked"
+    : > "$dir/docked"
+    rex focus "$anchor" >/dev/null 2>&1
+    echo "returned $count agent pane(s) to their own tabs"
+    ;;
+  ui) c=$(chan_name "${1:-}"); exec /usr/bin/python3 "$(dirname "$0")/zep-ui" "$c" ;;
+  open)
+    c=$(chan_name "${1:-}")
+    rex window new chat --json -- "$0" ui "$c" >/dev/null || die "cannot open a Rex tab"
+    echo "opened the chat tab"
+    ;;
+  *)
+    cat <<'EOF'
+zeppelin: a chat between you and your coding agents in Rex panes.
+
+For you:
+  zep open [CHANNEL]     open the chat screen in a new Rex tab
+  zep ui [CHANNEL]       show the chat screen in this terminal
+  zep who [CHANNEL]      list the members and their state
+  zep jump NAME [CHANNEL]   bring a member's pane beside the chat (from the chat screen)
+  zep back                  return those panes to their own tabs
+  zep start claude|codex|agy [NAME] [CHANNEL] [DIRECTORY]   open a new agent in a Rex tab and add it to the channel
+  zep revive NAME [CHANNEL]   start an agent that ended, with its saved session, and add it again
+  zep agents [CHANNEL]   list running agents that are not in the channel
+  zep invite BLOCK NAME [CHANNEL]   ask an agent to join
+  zep remove NAME [CHANNEL]         take a member out
+  zep pause | resume     stop or start delivery to agents
+
+For an agent:
+  zep join NAME [CHANNEL] [--pane BLOCK]   become a member (prints the rules)
+  zep post [-p PANE] [-c CHANNEL] "text"   post (PANE is your pane, from the message you got)
+                                                  @name in the text sends to that agent only; @me sends to no agent
+  zep read [-p PANE] [CHANNEL]             show messages held while you were busy
+  zep history [-n NUMBER] [CHANNEL]        show the last messages of a channel
+
+Every running agent in a Rex pane is a member of #general automatically.
+Another channel has only the agents that you invite.
+  zep leave [CHANNEL]
+EOF
+    ;;
+esac
