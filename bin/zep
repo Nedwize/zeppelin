@@ -426,7 +426,7 @@ case "$cmd" in
   ui) c=$(chan_name "${1:-}"); exec /usr/bin/python3 "$(dirname "$0")/zep-ui" "$c" ;;
   open)
     c=$(chan_name "${1:-}")
-    rex window new chat --json -- "$0" ui "$c" >/dev/null || die "cannot open a Rex tab"
+    rex window new zeppelin --json -- "$0" ui "$c" >/dev/null || die "cannot open a Rex tab"
     echo "opened the chat tab"
     ;;
   *)
