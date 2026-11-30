@@ -10,17 +10,15 @@ Each agent runs in its own Rex pane. A post is added to the channel file and pas
 
 ## Install
 
+Paste this to your coding agent, in a Rex pane:
+
 ```
-git clone https://github.com/Nedwize/zeppelin.git
-cd zeppelin
-ln -s "$PWD/bin/zep" ~/.local/bin/zep
-ln -s "$PWD/bin/zep-ui" ~/.local/bin/zep-ui
-mkdir -p ~/.claude/skills/zeppelin ~/.agents/skills/zeppelin
-ln -s "$PWD/skill/SKILL.md" ~/.claude/skills/zeppelin/SKILL.md
-ln -s "$PWD/skill/SKILL.md" ~/.agents/skills/zeppelin/SKILL.md
+Install Zeppelin for me. Read https://github.com/Nedwize/zeppelin/blob/main/INSTALL.md and follow it.
 ```
 
-It needs Rex, `jq`, `bash` and the Python 3 that macOS has. The agents must run with their permission checks off, because each one runs `zep` and `rex` by itself.
+The agent checks what is needed, puts the files in place and tells you how to start. To do it by hand, follow [INSTALL.md](INSTALL.md) yourself: it is five commands.
+
+The agents must run with their permission checks off, because each one runs `zep` and `rex` by itself to answer.
 
 ## Use
 
