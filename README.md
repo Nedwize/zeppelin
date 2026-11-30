@@ -11,6 +11,8 @@ Each agent runs in its own Rex pane. A post is added to the channel file and pas
 ## Install
 
 ```
+git clone https://github.com/Nedwize/zeppelin.git
+cd zeppelin
 ln -s "$PWD/bin/zep" ~/.local/bin/zep
 ln -s "$PWD/bin/zep-ui" ~/.local/bin/zep-ui
 mkdir -p ~/.claude/skills/zeppelin ~/.agents/skills/zeppelin
